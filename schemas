@@ -1,0 +1,95 @@
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+StatusType = Literal["active", "inactive", "bounced"]
+ChannelType = Literal["email", "sms", "push"]
+ConsentType = Literal["opted_in", "opted_out"]
+SortField = Literal["id", "created_at", "email"]
+SortDir = Literal["asc", "desc"]
+
+
+def _clean_tags(tags: list[str]) -> list[str]:
+    cleaned = [t.strip().lower() for t in tags if t.strip()]
+    return list(dict.fromkeys(cleaned))
+
+
+class ConsentIn(BaseModel):
+    channel: ChannelType
+    status: ConsentType
+    source: str = Field(default="api", min_length=1, max_length=64)
+
+
+class ConsentOut(BaseModel):
+    id: int
+    customer_id: int
+    channel: ChannelType
+    status: ConsentType
+    source: str
+    updated_at: datetime
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CustomerCreate(BaseModel):
+    email: EmailStr
+    first_name: str = Field(min_length=1, max_length=100)
+    last_name: str = Field(min_length=1, max_length=100)
+    phone: str | None = Field(default=None, max_length=32)
+    status: StatusType = "active"
+    country: str | None = Field(default=None, max_length=64)
+    tags: list[str] = Field(default_factory=list)
+    custom_attributes: dict[str, Any] = Field(default_factory=dict)
+    consents: list[ConsentIn] = Field(default_factory=list)
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: EmailStr) -> str:
+        return str(value).strip().lower()
+
+    @field_validator("tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str]) -> list[str]:
+        return _clean_tags(value)
+
+
+class CustomerUpdate(BaseModel):
+    email: EmailStr | None = None
+    first_name: str | None = Field(default=None, min_length=1, max_length=100)
+    last_name: str | None = Field(default=None, min_length=1, max_length=100)
+    phone: str | None = Field(default=None, max_length=32)
+    status: StatusType | None = None
+    country: str | None = Field(default=None, max_length=64)
+    tags: list[str] | None = None
+    custom_attributes: dict[str, Any] | None = None
+
+    @field_validator("email")
+    @classmethod
+    def normalize_email(cls, value: EmailStr | None) -> str | None:
+        return str(value).strip().lower() if value is not None else None
+
+    @field_validator("tags")
+    @classmethod
+    def normalize_tags(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_tags(value) if value is not None else None
+
+
+class CustomerOut(BaseModel):
+    id: int
+    email: EmailStr
+    first_name: str
+    last_name: str
+    phone: str | None
+    status: StatusType
+    country: str | None
+    tags: list[str]
+    custom_attributes: dict[str, Any]
+    consents: list[ConsentOut]
+    created_at: datetime
+    updated_at: datetime
+
+
+class CustomerPage(BaseModel):
+    items: list[CustomerOut]
+    next_cursor: str | None
+    has_more: bool
