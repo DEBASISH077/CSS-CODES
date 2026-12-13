@@ -1,0 +1,134 @@
+from collections.abc import Generator
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session, sessionmaker
+
+import app.models  # noqa: F401
+from app.core import AppError, Base, get_db, make_engine
+from app.main import create_app
+from app.schemas import CustomerCreate
+from app.service import CustomerService
+
+
+@pytest.fixture
+def db_session(tmp_path: Path) -> Generator[Session, None, None]:
+    eng = make_engine(f"sqlite:///{tmp_path / 'm1_unit.db'}")
+    Base.metadata.create_all(bind=eng)
+    SessionCls = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    db = SessionCls()
+    try:
+        yield db
+    finally:
+        db.close()
+        eng.dispose()
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Generator[TestClient, None, None]:
+    eng = make_engine(f"sqlite:///{tmp_path / 'm1_api.db'}")
+    Base.metadata.create_all(bind=eng)
+    SessionCls = sessionmaker(bind=eng, autoflush=False, autocommit=False)
+    app = create_app(rate_limit=200)
+
+    def override_db() -> Generator[Session, None, None]:
+        db = SessionCls()
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    app.dependency_overrides[get_db] = override_db
+    with TestClient(app) as test_client:
+        yield test_client
+    eng.dispose()
+
+
+def test_service_soft_delete_and_email_reuse(db_session: Session) -> None:
+    svc = CustomerService(db_session)
+    c1 = svc.create(CustomerCreate(email="dup@example.com", first_name="Asha", last_name="R"))
+    db_session.commit()
+
+    with pytest.raises(AppError) as exc:
+        svc.create(CustomerCreate(email="dup@example.com", first_name="Other", last_name="User"))
+    assert exc.value.status_code == 409
+
+    svc.delete(c1.id)
+    db_session.commit()
+
+    c2 = svc.create(CustomerCreate(email="dup@example.com", first_name="Asha", last_name="New"))
+    db_session.commit()
+    assert c2.id != c1.id
+
+
+def test_all_m1_endpoints(client: TestClient) -> None:
+    # Login as first user (admin) so protected /customers routes succeed
+    client.post("/api/v1/auth/register", json={"email": "admin@example.com", "password": "password123"})
+    token = client.post("/api/v1/auth/login", json={"email": "admin@example.com", "password": "password123"}).json()["access_token"]
+    client.headers["Authorization"] = f"Bearer {token}"
+
+    # D1: Health + X-Request-ID
+    health = client.get("/api/v1/health")
+    assert health.status_code == 200
+    assert "X-Request-ID" in health.headers
+
+    # D2 & D4: Create with tags & custom_attributes + duplicate conflict
+    r1 = client.post(
+        "/api/v1/customers",
+        json={
+            "email": "Alice@Example.com",
+            "first_name": "Alice",
+            "last_name": "Ray",
+            "country": "IN",
+            "tags": ["VIP", " vip ", "beta"],
+            "custom_attributes": {"plan": "pro"},
+        },
+    )
+    assert r1.status_code == 201
+    c1 = r1.json()
+    assert c1["email"] == "alice@example.com"
+    assert c1["tags"] == ["beta", "vip"]
+
+    dup = client.post(
+        "/api/v1/customers",
+        json={"email": "alice@example.com", "first_name": "A", "last_name": "B"},
+    )
+    assert dup.status_code == 409
+
+    r2 = client.post(
+        "/api/v1/customers",
+        json={"email": "bob@example.com", "first_name": "Bob", "last_name": "Sen", "country": "US", "tags": ["vip"]},
+    )
+    assert r2.status_code == 201
+
+    # D3: Search, filter, cursor pagination
+    page1 = client.get("/api/v1/customers?limit=1&tag=vip").json()
+    assert len(page1["items"]) == 1 and page1["has_more"] is True
+    page2 = client.get(f"/api/v1/customers?limit=1&tag=vip&cursor={page1['next_cursor']}").json()
+    assert len(page2["items"]) == 1 and page2["items"][0]["id"] != page1["items"][0]["id"]
+
+    # D4: Partial PATCH update
+    patched = client.patch(f"/api/v1/customers/{c1['id']}", json={"custom_attributes": {"plan": "enterprise"}})
+    assert patched.status_code == 200 and patched.json()["custom_attributes"]["plan"] == "enterprise"
+
+    # D5: Per-channel consent upsert + list
+    put1 = client.put(f"/api/v1/customers/{c1['id']}/consents", json={"channel": "email", "status": "opted_in"})
+    assert put1.status_code == 200
+    put2 = client.put(f"/api/v1/customers/{c1['id']}/consents", json={"channel": "email", "status": "opted_out"})
+    assert put2.status_code == 200 and put2.json()["status"] == "opted_out"
+    consents = client.get(f"/api/v1/customers/{c1['id']}/consents").json()
+    assert len(consents) == 1
+
+    # D2: Soft delete -> 404 on get, email reusable
+    assert client.delete(f"/api/v1/customers/{c1['id']}").status_code == 204
+    assert client.get(f"/api/v1/customers/{c1['id']}").status_code == 404
+    reused = client.post(
+        "/api/v1/customers",
+        json={"email": "alice@example.com", "first_name": "Alice", "last_name": "Reborn"},
+    )
+    assert reused.status_code == 201
